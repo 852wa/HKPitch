@@ -18,7 +18,8 @@ if(MSVC)
     add_compile_options(/W4 /utf-8 /permissive- /O2 /fp:fast)
 endif()
 
-add_library(voice_shifter STATIC src/voice-shifter.cpp src/voice-shifter.h src/psola.cpp src/psola.h src/three-band-eq.h)
+add_library(voice_shifter STATIC src/voice-shifter.cpp src/voice-shifter.h src/psola.cpp src/psola.h src/three-band-eq.h
+    src/voice-filter.cpp src/voice-filter.h)
 set_target_properties(voice_shifter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # OBS なしで動く確認用ツール
