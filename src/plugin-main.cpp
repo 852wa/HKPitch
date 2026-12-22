@@ -2,18 +2,18 @@
 // Copyright (C) 2026 hakoniwa
 // plugin-main.cpp
 //
-// OBS の音声フィルタ「HKPitch」（声のピッチ・フォルマント変換）。音の加工は voice-shifter.cpp が行い、
-// ここは OBS とのやりとり（設定画面・チャンネルの振り分け・スレッドの守り）だけを受け持つ。
+// OBS の音声フィルタ「HKPitch」（声のピッチ・フォルマント変換）。音の加工は voice-filter.cpp が行い、
+// ここは OBS とのやりとり（設定画面・時刻・スレッドの守り）だけを受け持つ。
 
 #include <obs-module.h>
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
+#include <memory>
 #include <mutex>
+#include <vector>
 
-#include "psola.h"
-#include "three-band-eq.h"
+#include "voice-filter.h"
 
 OBS_DECLARE_MODULE()
 OBS_MODULE_AUTHOR("hakoniwa")
@@ -56,58 +56,68 @@ const Preset kPresets[] = {
 
 struct Filter {
     obs_source_t *context = nullptr;
-    std::mutex mtx;
+
+    // 設定の更新どうしの順番を守る。音声スレッドは取らない
+    std::mutex update_mtx;
     uint32_t sample_rate = 0;
     int quality = -1;
     size_t channels = 0;
-    pf::ShifterParams params;
-    pf::PsolaShifter ch[kMaxChannels];
-    pf::ThreeBandEq eq[kMaxChannels]; // 「ぱきっと」用の前処理
-    float mid_gain = 1.0f; // 前処理の 3 バンドイコライザの中域の倍率（1 なら前処理なし）
-    bool follows_ch0[kMaxChannels] = {}; // 直前まで 0 番と同じ音だったので処理を省いたチャンネル
-    uint64_t last_ts = 0;
-};
 
-void init_shifters(Filter *f) {
-    for (size_t c = 0; c < kMaxChannels; ++c) {
-        if (c < f->channels)
-            f->ch[c].init(f->sample_rate, mode_latency(f->quality));
-        f->eq[c].init(f->sample_rate);
-        f->follows_ch0[c] = false;
-    }
-}
+    // 音声スレッドと共有するもの。確保や解放など時間のかかることは、この外でやる
+    std::mutex mtx;
+    std::unique_ptr<pf::VoiceFilter> voice;
+    bool started = false;
+    uint64_t next_ts = 0; // 次に来るはずの音の時刻
+};
 
 const char *pf_name(void *) {
     return T_("HKPitch.Name");
+}
+
+// 範囲外の値は obs-websocket や手で書いた設定ファイルから入りうるので、画面と同じ範囲に収める
+double get_clamped(obs_data_t *s, const char *key, double lo, double hi) {
+    return std::clamp(obs_data_get_double(s, key), lo, hi);
 }
 
 void pf_update(void *data, obs_data_t *s) {
     auto *f = static_cast<Filter *>(data);
     const uint32_t sr = audio_output_get_sample_rate(obs_get_audio());
     const size_t chs = std::clamp<size_t>(audio_output_get_channels(obs_get_audio()), 1, kMaxChannels);
-    const int quality = std::clamp((int)obs_data_get_int(s, S_QUALITY), (int)kQuality, (int)kLowLatency);
+    const int quality = (int)std::clamp<long long>(obs_data_get_int(s, S_QUALITY), kQuality, kLowLatency);
 
     pf::ShifterParams p;
-    p.pitch_ratio = (float)std::pow(2.0, obs_data_get_double(s, S_PITCH) / 12.0);
-    p.formant_ratio = (float)std::pow(2.0, obs_data_get_double(s, S_FORMANT) / 12.0);
-    p.mix = (float)(obs_data_get_double(s, S_MIX) / 100.0);
-    p.gain = (float)std::pow(10.0, obs_data_get_double(s, S_GAIN) / 20.0);
+    p.pitch_ratio = (float)std::pow(2.0, get_clamped(s, S_PITCH, -24.0, 24.0) / 12.0);
+    p.formant_ratio = (float)std::pow(2.0, get_clamped(s, S_FORMANT, -12.0, 12.0) / 12.0);
+    p.mix = (float)(get_clamped(s, S_MIX, 0.0, 100.0) / 100.0);
+    p.gain = (float)std::pow(10.0, get_clamped(s, S_GAIN, -24.0, 24.0) / 20.0);
     // ぱきっと＝中域を 0 倍（OBS の 3 バンドの最小 -20dB よりさらに深く）、はっきり＝中域 -10dB
     const bool pakitto = obs_data_get_bool(s, S_PAKITTO);
     const bool hakkiri = obs_data_get_bool(s, S_HAKKIRI);
     const float mid_gain = pakitto ? 0.0f : hakkiri ? (float)std::pow(10.0, -10.0 / 20.0) : 1.0f;
 
+    std::lock_guard<std::mutex> update_lock(f->update_mtx);
+    std::unique_ptr<pf::VoiceFilter> voice;
+    std::unique_ptr<pf::ShifterBank> bank;
+    std::vector<std::unique_ptr<pf::ShifterBank>> trash;
+    trash.reserve(4);
+    if (sr != f->sample_rate || chs != f->channels)
+        voice = std::make_unique<pf::VoiceFilter>(sr, (int)chs, mode_latency(quality), p, mid_gain);
+    else if (quality != f->quality)
+        bank = std::make_unique<pf::ShifterBank>(sr, (int)chs, mode_latency(quality), p);
+    f->sample_rate = sr;
+    f->channels = chs;
+    f->quality = quality;
+
+    // 古い方は voice と trash に入るので、ロックを放したあとに解放される
     std::lock_guard<std::mutex> lock(f->mtx);
-    if (sr != f->sample_rate || chs != f->channels || quality != f->quality) {
-        f->sample_rate = sr;
-        f->channels = chs;
-        f->quality = quality;
-        init_shifters(f);
+    if (voice) {
+        f->voice.swap(voice);
+        f->started = false;
+    } else {
+        f->voice->set_params(p, mid_gain);
+        if (bank)
+            f->voice->switch_bank(std::move(bank), trash);
     }
-    f->params = p;
-    f->mid_gain = mid_gain;
-    for (size_t c = 0; c < f->channels; ++c)
-        f->ch[c].set_params(p);
 }
 
 void *pf_create(obs_data_t *settings, obs_source_t *source) {
@@ -129,60 +139,20 @@ obs_audio_data *pf_filter_audio(void *data, obs_audio_data *audio) {
 
     std::lock_guard<std::mutex> lock(f->mtx);
 
-    // 長く途切れたあとは、前の音の残りが混ざらないように空にする
-    if (f->last_ts && (audio->timestamp < f->last_ts || audio->timestamp - f->last_ts > 500000000ULL)) {
-        for (size_t c = 0; c < f->channels; ++c)
-            f->ch[c].reset();
+    // 時刻が大きく飛んだ（長い中断や、やり直し）あとは、前の音の残りが混ざらないように空にする。
+    // 少し前後に揺れるだけなら続きとして扱う（空にすると、遅延のぶん音が途切れてしまう）
+    if (f->started) {
+        const uint64_t gap = audio->timestamp > f->next_ts ? audio->timestamp - f->next_ts : f->next_ts - audio->timestamp;
+        if (gap > 500000000ULL)
+            f->voice->reset();
     }
-    f->last_ts = audio->timestamp;
+    f->started = true;
+    f->next_ts = audio->timestamp + (f->sample_rate ? (uint64_t)frames * 1000000000ULL / f->sample_rate : 0);
 
-    // 「ぱきっと」「はっきり」：3 バンドイコライザで中域（800Hz〜5kHz）を下げてから処理する
-    if (f->mid_gain < 1.0f) {
-        for (size_t c = 0; c < f->channels; ++c) {
-            auto *d = reinterpret_cast<float *>(audio->data[c]);
-            if (!d)
-                continue;
-            for (uint32_t i = 0; i < frames; ++i)
-                d[i] = f->eq[c].process(d[i], 1.0f, f->mid_gain, 1.0f);
-        }
-    }
-
-    auto *ch0 = reinterpret_cast<float *>(audio->data[0]);
-    if (!ch0)
-        return audio;
-
-    // マイクはたいてい全チャンネル同じ音。そのときは 0 番だけ処理して写す（負荷が半分以下になる）
-    bool all_same = true;
-    for (size_t c = 1; c < f->channels && all_same; ++c) {
-        const auto *d = reinterpret_cast<const float *>(audio->data[c]);
-        if (d && std::memcmp(d, ch0, sizeof(float) * frames) != 0)
-            all_same = false;
-    }
-
-    if (all_same) {
-        f->ch[0].process(ch0, ch0, (int)frames);
-        for (size_t c = 1; c < f->channels; ++c) {
-            auto *d = reinterpret_cast<float *>(audio->data[c]);
-            if (!d)
-                continue;
-            std::memcpy(d, ch0, sizeof(float) * frames);
-            f->follows_ch0[c] = true;
-        }
-        return audio;
-    }
-
-    // 別々の音になった：省いていたチャンネルは 0 番の状態（ここまで同じ入力だった）を引き継ぐ
-    for (size_t c = 1; c < f->channels; ++c) {
-        if (f->follows_ch0[c]) {
-            f->ch[c] = f->ch[0];
-            f->follows_ch0[c] = false;
-        }
-    }
-    for (size_t c = 0; c < f->channels; ++c) {
-        auto *d = reinterpret_cast<float *>(audio->data[c]);
-        if (d)
-            f->ch[c].process(d, d, (int)frames);
-    }
+    float *ch[kMaxChannels] = {};
+    for (size_t c = 0; c < f->channels; ++c)
+        ch[c] = reinterpret_cast<float *>(audio->data[c]);
+    f->voice->process(ch, (int)frames);
     return audio;
 }
 

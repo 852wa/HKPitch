@@ -1,6 +1,8 @@
 @echo off
+rem cmd misreads this file (UTF-8) if it was started in another code page, so switch first and run it again in a new cmd.
+set "HKPITCH_SELF=%~f0"
+if not "%~1"=="utf8" (chcp 65001 >nul & "%SystemRoot%\System32\cmd.exe" /d /c call "%%HKPITCH_SELF%%" utf8 & call exit /b %%errorlevel%%)
 setlocal
-chcp 65001 >nul
 title HKPitch のアンインストール
 
 set "DEST=%ProgramData%\obs-studio\plugins\HKPitch"
@@ -13,12 +15,15 @@ echo.
 if not exist "%DEST%" goto not_installed
 
 if defined HKPITCH_TEST_DEST goto remove
-tasklist /FI "IMAGENAME eq obs64.exe" 2>nul | find /I "obs64.exe" >nul
+"%SystemRoot%\System32\tasklist.exe" /FI "IMAGENAME eq obs64.exe" 2>nul | "%SystemRoot%\System32\find.exe" /I "obs64.exe" >nul
 if not errorlevel 1 goto obs_running
 
 :remove
-rmdir /s /q "%DEST%"
+rem 使われている最中だと名前を変えられない。そのときは何も消さずにやめる（一部だけ消えるのを防ぐ）
+if exist "%DEST%.old" rmdir /s /q "%DEST%.old" 2>nul
+move "%DEST%" "%DEST%.old" >nul 2>nul
 if exist "%DEST%" goto remove_failed
+rmdir /s /q "%DEST%.old" 2>nul
 echo   取りのぞきました。
 echo   OBS のシーンに付けていた HKPitch のフィルタは、OBS 側で削除してください。
 echo.
@@ -38,8 +43,9 @@ set "CODE=2"
 goto finish
 
 :remove_failed
-echo   [!] 取りのぞけませんでした。右クリックして「管理者として実行」を試してください。
-echo       場所：%DEST%
+echo   [!] 取りのぞけませんでした。OBS など、HKPitch を使っているソフトをすべて終了してください。
+echo       それでもだめなときは、右クリックして「管理者として実行」を試してください。
+echo       場所："%DEST%"
 echo.
 set "CODE=3"
 goto finish
