@@ -18,6 +18,9 @@ constexpr double kPi = 3.14159265358979323846;
 // パラメータを動かしたとき、この時間（秒）くらいでなめらかに新しい値へ移る
 constexpr double kGlideSeconds = 0.04;
 
+// 目印は長くても 0.1 秒ぶん（最短 0.8ms 間隔）しか持たないので、これで足りる
+constexpr size_t kMaxMarks = 256;
+
 } // namespace
 
 void PsolaShifter::init(double sample_rate, double latency_sec) {
@@ -65,6 +68,12 @@ void PsolaShifter::init(double sample_rate, double latency_sec) {
     dmask_ = dsize - 1;
     dbuf_.assign(dsize, 0.0f);
     ydiff_.assign(yin_w_ + tau_max_ + 2, 0.0f);
+    ynorm_.assign(tau_max_ + 2, 1.0f);
+    scores_.assign(2 * (size_t)(max_period_ * 0.25f) + 3, 0.0);
+    marks_.reserve(kMaxMarks);
+    grains_.reserve(kMaxLinkedFrames);
+    mix_s_.init(sr_);
+    gain_s_.init(sr_);
     reset();
 }
 
@@ -88,9 +97,12 @@ void PsolaShifter::reset() {
     lead_ = cap_half_;
     pitch_s_ = params_.pitch_ratio;
     formant_s_ = params_.formant_ratio;
+    grains_.clear();
+    mix_s_.snap(std::clamp(params_.mix, 0.0f, 1.0f));
+    gain_s_.snap(params_.gain);
 }
 
-void PsolaShifter::process(const float *in, float *out, int frames) {
+void PsolaShifter::process(const float *in, float *out, int frames, const PsolaShifter *leader) {
     if (!ready()) {
         for (int i = 0; i < frames; ++i)
             out[i] = in[i];
@@ -98,26 +110,52 @@ void PsolaShifter::process(const float *in, float *out, int frames) {
     }
     const float mix = std::clamp(params_.mix, 0.0f, 1.0f);
     const float gain = params_.gain;
+    grains_.clear();
+    size_t next = 0;
     for (int i = 0; i < frames; ++i) {
-        push_input(in[i]);
-        make_marks();
+        push_input(in[i], !leader);
+        if (!leader)
+            make_marks();
         const int64_t o = n_ - 1 - latency_; // いま出力する位置（入力の時間軸）
         // グレインは左半分が出力に間に合うぎりぎりで置く（そのぶん先の入力を多く見られる）。
         // 左半分の長さは直前のグレインから見積もり、周期が伸びたときのために少し余裕をみる
-        while (next_grain_ - lead_ < (double)(o + 1))
-            place_grain();
+        if (leader) {
+            for (; next < leader->grains_.size() && leader->grains_[next].n <= n_; ++next)
+                render_grain(leader->grains_[next]);
+        } else {
+            while (next_grain_ - lead_ < (double)(o + 1))
+                place_grain();
+        }
         float &slot = acc_[(size_t)(o & mask_)];
         const float wet = slot;
         slot = 0.0f;
         const float dry = at(o);
-        out[i] = (dry + (wet - dry) * mix) * gain;
+        out[i] = (dry + (wet - dry) * mix_s_.next(mix)) * gain_s_.next(gain);
     }
 }
 
-void PsolaShifter::push_input(float x) {
+void PsolaShifter::adopt_analysis(const PsolaShifter &leader) {
+    yin_count_ = leader.yin_count_;
+    voiced_ = leader.voiced_;
+    period_ = leader.period_;
+    std::copy(std::begin(leader.recent_), std::end(leader.recent_), recent_);
+    recent_n_ = leader.recent_n_;
+    hold_left_ = leader.hold_left_;
+    marks_ = leader.marks_;
+    lead_ = leader.lead_;
+    next_grain_ = leader.next_grain_;
+    pitch_s_ = leader.pitch_s_;
+    formant_s_ = leader.formant_s_;
+}
+
+void PsolaShifter::push_input(float x, bool detect) {
+    x = clean_sample(x);
     in_[(size_t)(n_ & mask_)] = x;
     lp1_ = lp_a_ * lp1_ + (1.0f - lp_a_) * x;
     lp2_ = lp_a_ * lp2_ + (1.0f - lp_a_) * lp1_;
+    // 無音が続くと非正規化数になって急に重くなるので、小さくなりきったら 0 にする
+    lp1_ = clean_sample(lp1_);
+    lp2_ = clean_sample(lp2_);
     lp_[(size_t)(n_ & mask_)] = lp2_;
 
     if (++dec_phase_ >= dec_) {
@@ -128,7 +166,7 @@ void PsolaShifter::push_input(float x) {
             y += fir_[k] * at(n_ - k);
         dbuf_[(size_t)(nd_ & dmask_)] = y;
         ++nd_;
-        if (++yin_count_ >= yin_hop_) {
+        if (detect && ++yin_count_ >= yin_hop_) {
             yin_count_ = 0;
             run_pitch_detection();
         }
@@ -152,8 +190,8 @@ void PsolaShifter::run_pitch_detection() {
     const double rms = std::sqrt(energy / w);
 
     // 差分関数 → 累積平均で正規化
-    static thread_local std::vector<float> d;
-    d.assign(tmax + 2, 1.0f);
+    std::vector<float> &d = ynorm_;
+    std::fill(d.begin(), d.end(), 1.0f);
     double running = 0;
     for (int tau = 1; tau <= tmax; ++tau) {
         double s = 0;
@@ -230,15 +268,14 @@ void PsolaShifter::run_pitch_detection() {
 }
 
 // 直前の目印と波形がいちばんよく重なる位置を、予測位置のまわりで探す
-double PsolaShifter::align_to_previous(const Mark &prev, double predicted, float period) const {
+double PsolaShifter::align_to_previous(const Mark &prev, double predicted, float period) {
     const int h = std::max(2, (int)(period * 0.5f));
     const int r = std::max(1, (int)(period * 0.25f));
     const int64_t pb = (int64_t)std::llround(prev.pos);
     const int64_t c0 = (int64_t)std::llround(predicted);
     double best = -1e30, s_prev = 0, s_next = 0;
     int best_d = 0;
-    static thread_local std::vector<double> scores;
-    scores.assign(2 * r + 1, 0.0);
+    std::vector<double> &scores = scores_; // 2r+1 個使う
     for (int dd = -r; dd <= r; ++dd) {
         const int64_t c = c0 + dd;
         double num = 0, den = 0;
@@ -309,8 +346,11 @@ void PsolaShifter::make_marks() {
         }
     }
     const double keep_from = next_grain_ - 2.0 * max_period_ - cap_half_;
-    while (marks_.size() > 4 && marks_[1].pos < keep_from)
-        marks_.pop_front();
+    size_t drop = 0;
+    while (marks_.size() - drop > 4 && marks_[drop + 1].pos < keep_from)
+        ++drop;
+    if (drop)
+        marks_.erase(marks_.begin(), marks_.begin() + (std::ptrdiff_t)drop);
 }
 
 void PsolaShifter::place_grain() {
@@ -365,19 +405,26 @@ void PsolaShifter::place_grain() {
     // 重なりが多いときは、重なった分だけ小さくして音量をそろえる
     const double g = half_r >= spacing ? spacing / half_r : 1.0;
 
-    const int64_t o = n_ - 1 - latency_;
-    const int64_t q0 = std::max((int64_t)std::ceil(s - half_l), o);
-    const int64_t q1 = (int64_t)std::floor(s + half_r);
-    for (int64_t q = q0; q <= q1; ++q) {
-        const double rel = (double)q - s;
-        const double w = 0.5 + 0.5 * std::cos(kPi * rel / (rel < 0 ? half_l : half_r));
-        acc_[(size_t)(q & mask_)] += (float)(g * w * interp(m.pos + rel * f));
-    }
+    const Grain grain = {n_, m.pos, s, f, half_l, half_r, g};
+    if (grains_.size() < grains_.capacity())
+        grains_.push_back(grain);
+    render_grain(grain);
     next_grain_ += spacing;
 
     const double a = 1.0 - std::exp(-spacing / (kGlideSeconds * sr_));
     pitch_s_ = (float)std::exp(std::log(pitch_s_) + (std::log(p_target) - std::log(pitch_s_)) * a);
     formant_s_ = (float)std::exp(std::log(formant_s_) + (std::log(f_target) - std::log(formant_s_)) * a);
+}
+
+void PsolaShifter::render_grain(const Grain &g) {
+    const int64_t o = n_ - 1 - latency_;
+    const int64_t q0 = std::max((int64_t)std::ceil(g.dst - g.half_l), o);
+    const int64_t q1 = (int64_t)std::floor(g.dst + g.half_r);
+    for (int64_t q = q0; q <= q1; ++q) {
+        const double rel = (double)q - g.dst;
+        const double w = 0.5 + 0.5 * std::cos(kPi * rel / (rel < 0 ? g.half_l : g.half_r));
+        acc_[(size_t)(q & mask_)] += (float)(g.gain * w * interp(g.src + rel * g.step));
+    }
 }
 
 float PsolaShifter::interp(double pos) const {
