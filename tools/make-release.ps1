@@ -14,14 +14,18 @@ if (-not $SourceUrl) {
 }
 
 # プラグインをビルド（OBS への自動コピーはしない）
-cmake --build "$root/build" --config Release --target HKPitch | Out-Host
+# ふだんの build/ は local.cmake で自動コピーが入っていることがあるので、別のフォルダを使う
+$build = "$root/build/package"
+cmake -S $root -B $build -A x64 -DHKPITCH_INSTALL_TO_OBS=OFF | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "CMake の設定に失敗しました" }
+cmake --build $build --config Release --target HKPitch | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました" }
 
 $name = "HKPitch-$version-windows-x64"
 $stage = "$root/dist/$name"
 if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 New-Item -ItemType Directory -Force "$stage/HKPitch/bin/64bit" | Out-Null
-Copy-Item "$root/build/Release/HKPitch.dll" "$stage/HKPitch/bin/64bit/"
+Copy-Item "$build/Release/HKPitch.dll" "$stage/HKPitch/bin/64bit/"
 Copy-Item -Recurse "$root/data" "$stage/HKPitch/data"
 
 # バッチファイルは改行を CRLF・BOM なしに（cmd が正しく読めるように）
