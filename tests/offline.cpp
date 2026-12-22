@@ -4,7 +4,7 @@
 //
 // OBS なしで音声処理部分を確かめるための道具。
 //   offline test                                   … 自動テスト（数値で合否を出す）
-//   offline [identity|pitch|formant|live|echo|glide|speed] … 一部のテストだけ
+//   offline [identity|pitch|formant|live|echo|wobble|onset|quiet|pakitto|glide|speed] … 一部のテストだけ
 //   offline render in.wav out.wav ピッチ フォルマント [pv|pvlow|sweep] … WAV を加工して書き出す（既定は PSOLA。sweep はピッチをゆっくり上下）
 
 #include "../src/psola.h"

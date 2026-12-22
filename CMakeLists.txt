@@ -25,6 +25,21 @@ set_target_properties(voice_shifter PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_executable(hkpitch-offline tests/offline.cpp)
 target_link_libraries(hkpitch-offline PRIVATE voice_shifter)
 
+# plugin-main.cpp を、にせの obs-module.h（tests/obs-stub）と組み合わせて OBS なしで動かすテスト
+add_executable(hkpitch-plugin-test tests/plugin.cpp)
+target_include_directories(hkpitch-plugin-test PRIVATE tests/obs-stub)
+target_link_libraries(hkpitch-plugin-test PRIVATE voice_shifter)
+
+enable_testing()
+foreach(t identity pitch formant live echo wobble onset quiet pakitto glide speed)
+    add_test(NAME offline-${t} COMMAND hkpitch-offline ${t})
+endforeach()
+foreach(t nan alloc click onesided stereo voices formats bounds timestamps silence onset detector threads speed)
+    add_test(NAME plugin-${t} COMMAND hkpitch-plugin-test ${t})
+endforeach()
+# 時間を測るテストは、ほかと同時に動かさない
+set_tests_properties(offline-speed plugin-silence plugin-speed PROPERTIES RUN_SERIAL ON)
+
 if(EXISTS "${OBS_LIBRARY}" AND EXISTS "${OBS_SOURCE_DIR}/libobs/obs-module.h")
     add_library(obs_import SHARED IMPORTED GLOBAL)
     set_target_properties(obs_import PROPERTIES
